@@ -101,7 +101,6 @@ let libraryAdvanceLock = false;
 let playbackStartToken = 0;
 let uploadStreamToken = 0;
 let activeUploadStreamCleanup = null;
-let uploadAdvanceTimer = null;
 const PLAYBACK_SUPERSEDED_CODE = 'PLAYBACK_SUPERSEDED';
 
 const parseTime = (value) => {
@@ -1062,27 +1061,6 @@ const advanceLibraryPlayback = async (deviceHost) => {
     }
 };
 
-const scheduleLibraryAdvanceAfterUploadEnd = (deviceHost, sourceItemId, sourceStreamToken) => {
-    if (!deviceHost || !sourceItemId) return;
-    if (uploadAdvanceTimer) {
-        clearTimeout(uploadAdvanceTimer);
-        uploadAdvanceTimer = null;
-    }
-    uploadAdvanceTimer = setTimeout(() => {
-        uploadAdvanceTimer = null;
-        if (
-            currentSourceType !== 'upload'
-            || currentLibraryItemId !== sourceItemId
-            || sourceStreamToken !== uploadStreamToken
-            || libraryAdvanceLock
-        ) {
-            return;
-        }
-        log('- Upload finished; advancing library playback.');
-        advanceLibraryPlayback(deviceHost);
-    }, 500);
-};
-
 log(`BOOT: Starting Sonons v${VERSION}...`);
 ensureMediaCacheDir();
 ensureUploadsDir();
@@ -1153,16 +1131,20 @@ const startPlaybackMonitor = () => {
     if (playbackMonitorTimer) return;
     playbackMonitorTimer = setInterval(async () => {
         if (playbackMonitorBusy) return;
-        if (!lastPlayback?.deviceHost) return;
+        const playback = lastPlayback;
+        const isCurrent = () => playback === lastPlayback && playback.startToken === playbackStartToken;
+        if (!playback?.deviceHost || !isCurrent()) return;
         playbackMonitorBusy = true;
         const previousState = currentPlaybackState;
         try {
             const device = new Sonos(lastPlayback.deviceHost);
-            const nextState = String(await device.getCurrentState() || 'stopped').toLowerCase();
+            const nextState = String(await device.getCurrentState() || '').toLowerCase();
+            if (!nextState || !isCurrent()) return;
             currentPlaybackState = nextState;
             if (nextState === 'playing' || nextState === 'paused') {
                 try {
                     const track = await device.currentTrack();
+                    if (!isCurrent()) return;
                     syncPlaybackProgress(track);
                 } catch (trackErr) {
                     log(`[WARN] Playback progress refresh failed: ${trackErr.message}`);
@@ -1180,7 +1162,7 @@ const startPlaybackMonitor = () => {
                 advancePlaylist(lastPlayback.deviceHost);
             } else if (
                 currentSourceType === 'upload'
-                && previousState === 'playing'
+                && (previousState === 'playing' || previousState === 'transitioning')
                 && nextState === 'stopped'
                 && !libraryAdvanceLock
             ) {
@@ -1261,10 +1243,6 @@ const resetPlaybackState = () => {
     currentLibraryItemId = null;
     restartAttempts = 0;
     lastPlayback = null;
-    if (uploadAdvanceTimer) {
-        clearTimeout(uploadAdvanceTimer);
-        uploadAdvanceTimer = null;
-    }
     if (activeUploadStreamCleanup) {
         activeUploadStreamCleanup();
         activeUploadStreamCleanup = null;
@@ -1983,6 +1961,7 @@ const startPlayback = async (deviceHost, youtubeUrl, fallbackMeta = null) => {
             assertStillLatest();
             log(`[SUCCESS] Device accepted: ${option.label}`);
             lastPlayback = {
+                startToken,
                 deviceHost: coordinatorHost,
                 uri: option.uri,
                 metadata: option.metadata,
@@ -2062,6 +2041,12 @@ const startUploadedPlayback = async (deviceHost, item) => {
         `<DIDL-Lite xmlns:dc="http://purl.org/dc/elements/1.1/" xmlns:upnp="urn:schemas-upnp-org:metadata-1-0/upnp/" xmlns:r="urn:schemas-rinconnetworks-com:metadata-1-0/" xmlns="urn:schemas-upnp-org:metadata-1-0/DIDL-Lite/"><item id="-1" parentID="-1" restricted="1"><dc:title>${titleValue}</dc:title><upnp:class>object.item.audioItem.audioBroadcast</upnp:class><desc id="cdudn" nameSpace="urn:schemas-rinconnetworks-com:metadata-1-0/">SA_RINCON65031_</desc></item></DIDL-Lite>`;
 
     const candidates = [
+        ...(path.extname(filePath).toLowerCase() === '.mp3' ? [{
+            label: 'upload MP3 file',
+            uri: `http://${streamHost}/uploads/${encodeURIComponent(path.basename(filePath))}`,
+            metadata: ''
+        }] : []),
+        { label: 'upload HTTP track', uri: uriHttp, metadata: '' },
         { label: 'upload + meta', uri: uriMp3Radio, metadata: buildMetadata(safeTitle) },
         { label: 'upload + ascii-meta', uri: uriMp3Radio, metadata: buildMetadata(safeAsciiTitle) },
         { label: 'upload + empty', uri: uriMp3Radio, metadata: '' },
@@ -2080,6 +2065,7 @@ const startUploadedPlayback = async (deviceHost, item) => {
             await withRetry(() => device.play(), { label: 'Play upload', attempts: 3, baseDelay: 400 });
             assertStillLatest();
             lastPlayback = {
+                startToken,
                 deviceHost: coordinatorHost,
                 uri: option.uri,
                 metadata: option.metadata,
@@ -2254,10 +2240,7 @@ app.get('/sonons.mp3', async (req, res) => {
             activeUploadStreamCleanup();
             activeUploadStreamCleanup = null;
         }
-        const sourceItemId = currentLibraryItemId;
         const sourceStreamToken = ++uploadStreamToken;
-        const sourceDeviceHost = lastPlayback?.deviceHost;
-        const sourceFile = currentMediaFile;
         const ffArgs = [
             '-hide_banner',
             '-loglevel', 'error',
@@ -2295,9 +2278,6 @@ app.get('/sonons.mp3', async (req, res) => {
             if (code !== 0 && code !== 255 && code !== null) {
                 log(`FF Upload Exit: code=${code} signal=${signal}`);
                 if (ffErr) log(`FF Stderr: ${ffErr.replace(/\s+/g, ' ').trim()}`);
-            }
-            if (code === 0 && signal == null && currentMediaFile === sourceFile) {
-                scheduleLibraryAdvanceAfterUploadEnd(sourceDeviceHost, sourceItemId, sourceStreamToken);
             }
         });
 
